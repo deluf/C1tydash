@@ -5,7 +5,7 @@ The head unit brand is junsun, the specs are:
 - 6GB RAM / 128GB storage / 8 core CPU
 - 1280x720 resolution 10.1 inches display
 
-Connected via UART over USB, there is a microcontroller (you can assume its an Arduino or an ESP32, but it's not important) that controls a WS2812B led strip through the FastLED library.
+Connected via UART over USB, there is a Arduino UNO R3 microcontroller that controls a WS2812B led strip through the FastLED library.
 
 Whatever you do, you can safely fine tune for this specific setup: the app will only ever run under the specific conditions stated above (concrete example: fine tune the user interface for this specific resolution).
 
