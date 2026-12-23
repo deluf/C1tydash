@@ -135,6 +135,10 @@ The CRC of the ASCII text `123456789` is `0xF4`.
   but do not call `show()` while a frame is partially received. An ESP32 does not have this problem.
 - Opening the port reboots an Uno/Nano. The app keeps sending HELLO for 10 s, then reopens the port, so
   `setup()` must finish well within that time.
+- With a cap from `FastLED.setMaxRefreshRate()`, `show()` busy-waits for the next frame, which at low rates
+  delays the replies past 100 ms. The firmware passes 0 and paces the frames in `loop()` instead.
+- `show()` turns dithering off for good once the frame rate drops below 100 Hz, so call `setDither()` before
+  every frame.
 - Do not print debug text on this UART. The app skips it, but it delays the replies.
 
 Receiver sketch:
