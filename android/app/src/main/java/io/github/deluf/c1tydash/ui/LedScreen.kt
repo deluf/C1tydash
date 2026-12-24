@@ -1,15 +1,18 @@
 package io.github.deluf.c1tydash.ui
 
 import android.graphics.Color.RGBToHSV
+import android.os.SystemClock
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,20 +20,24 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.FloatState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -41,21 +48,27 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.deluf.c1tydash.led.Correction
 import io.github.deluf.c1tydash.led.Effect
+import io.github.deluf.c1tydash.led.KELVIN_RANGE
 import io.github.deluf.c1tydash.led.LedController
 import io.github.deluf.c1tydash.led.LedState
 import io.github.deluf.c1tydash.led.LinkStatus
+import io.github.deluf.c1tydash.led.PROTOCOL_VERSION
+import io.github.deluf.c1tydash.led.SPEED_RANGE
 import io.github.deluf.c1tydash.led.Palette
 import io.github.deluf.c1tydash.led.Param
-import io.github.deluf.c1tydash.led.Temperature
+import io.github.deluf.c1tydash.led.toBytes
 import io.github.deluf.c1tydash.ui.theme.Dash
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -65,12 +78,20 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private enum class LedTab(val title: String) { EFFECTS("Effects"), COLOUR("Colour"), STRIP("Strip setup") }
+private enum class LedTab(val title: String) { EFFECTS("Effects"), COLOR("Color"), SETUP("Setup") }
 
 private typealias Change = ((LedState) -> LedState) -> Unit
 
 private fun rgb(value: Int) = Color(0xFF000000.toInt() or value)
 private fun Color.toRgb() = toArgb() and 0xFFFFFF
+private fun Int.channel(shift: Int) = this shr shift and 0xFF
+private fun Int.withChannel(shift: Int, value: Int) = this and (0xFF shl shift).inv() or (value shl shift)
+
+/** Name, position in 0xRRGGBB and slider color. */
+private val CHANNELS = listOf(
+    Triple("Red", 16, Dash.Red), Triple("Green", 8, Dash.Green), Triple("Blue", 0, Dash.Blue),
+)
+
 private fun percent(v: Int) = "${(v * 100 / 255f).roundToInt()}%"
 
 @Composable
@@ -78,61 +99,95 @@ fun LedScreen(controller: LedController) {
     val state by controller.state.collectAsState()
     val status by controller.status.collectAsState()
     var tab by rememberSaveable { mutableStateOf(LedTab.EFFECTS) }
+    val connected = status as? LinkStatus.Connected
+    // For debugging without a controller. Lasts until the next connection.
+    var popupDismissed by remember { mutableStateOf(false) }
+    LaunchedEffect(connected != null) { if (connected != null) popupDismissed = false }
+    val blocked = connected == null && !popupDismissed
 
-    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-            Column(Modifier.width(300.dp)) {
-                Text("Ambient light", fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                StatusLine(status, controller::retryPermission)
+    Box {
+        Column(
+            // Under the popup nothing can be reached, not even by accessibility services.
+            Modifier.fillMaxSize().then(if (blocked) Modifier.clearAndSetSemantics {} else Modifier).padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                Text("Ambient light", Modifier.width(300.dp), fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                Segmented(LedTab.entries, tab, { it.title }, { tab = it }, Modifier.weight(1f))
             }
-            Segmented(LedTab.entries, tab, { it.title }, { tab = it }, Modifier.weight(1f))
-            DashSwitch(state.power, "LED power", { on -> controller.update { it.copy(power = on) } })
+            val change: Change = controller::update
+            val content = Modifier.weight(1f)
+            when (tab) {
+                LedTab.EFFECTS -> EffectsTab(state, change, { tab = LedTab.COLOR }, content)
+                LedTab.COLOR -> ColorTab(state, change, content)
+                LedTab.SETUP -> SetupTab(state, connected, change, controller, content)
+            }
         }
-        val change: Change = controller::update
-        val content = Modifier.weight(1f).alpha(if (state.power) 1f else .45f)
-        when (tab) {
-            LedTab.EFFECTS -> EffectsTab(state, status, change, { tab = LedTab.COLOUR }, content)
-            LedTab.COLOUR -> ColourTab(state, change, content)
-            LedTab.STRIP -> StripTab(state, status, change, controller::saveAsPowerOnDefault, content)
-        }
+        if (blocked) ConnectionPopup(status, controller::retryPermission) { popupDismissed = true }
     }
 }
 
+/** Covers the screen until the controller is back. Only a triple tap, meant for debugging, dismisses it. */
 @Composable
-private fun StatusLine(status: LinkStatus, retryPermission: () -> Unit) {
-    val (color, text) = when (status) {
-        LinkStatus.Disconnected -> Dash.Red to "Controller not found"
-        LinkStatus.NoPermission -> Dash.Orange to "Tap to allow USB access"
-        is LinkStatus.Connecting -> Dash.Orange to "Waiting for ${status.device}…"
-        is LinkStatus.Incompatible -> Dash.Red to "Unsupported protocol v${status.protocol}"
-        is LinkStatus.Connected -> status.rejected?.let {
-            Dash.Orange to "Refused: ${it.name.lowercase().replace('_', ' ')}"
-        } ?: (Dash.Green to "Connected · firmware ${status.firmware.version}")
+private fun ConnectionPopup(status: LinkStatus, retryPermission: () -> Unit, dismiss: () -> Unit) {
+    val (title, text) = when (status) {
+        LinkStatus.NoPermission ->
+            "USB access needed" to "Android must allow the app to use the light controller."
+        is LinkStatus.Connecting ->
+            "Connecting…" to "Waiting for an answer from ${status.device}."
+        is LinkStatus.Incompatible ->
+            "Update needed" to "The controller speaks version ${status.protocol} of the protocol, but the app " +
+                "needs version $PROTOCOL_VERSION. Flash the matching firmware, or update the app."
+        else ->
+            "Controller not found" to "Check USB connection"
     }
-    Row(
-        Modifier.clickable(status == LinkStatus.NoPermission, onClick = retryPermission),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    val failed = status is LinkStatus.Disconnected || status is LinkStatus.Incompatible
+    val shape = RoundedCornerShape(28.dp)
+    Box(
+        Modifier.fillMaxSize().background(Color(0xB3000000)).pointerInput(Unit) {
+            var taps = 0
+            var lastTap = 0L
+            detectTapGestures {
+                val now = SystemClock.uptimeMillis()
+                taps = if (now - lastTap < 600) taps + 1 else 1
+                lastTap = now
+                if (taps == 3) dismiss()
+            }
+        },
+        contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(10.dp).background(color, CircleShape))
-        Text(text, fontSize = 17.sp, color = Dash.TextDim, maxLines = 1)
+        Column(
+            Modifier
+                .width(520.dp)
+                .clip(shape)
+                .background(if (failed) Dash.RedDark else Dash.CardHigh)
+                .border(3.dp, if (failed) Dash.Red else Color.Transparent, shape)
+                .padding(32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text(title, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            Text(text, fontSize = 19.sp, lineHeight = 26.sp, color = if (failed) Color.White else Dash.TextDim, textAlign = TextAlign.Center)
+            if (status == LinkStatus.NoPermission) {
+                DashButton("Allow USB access", retryPermission, Modifier.padding(top = 8.dp).fillMaxWidth())
+            }
+        }
     }
 }
 
 // ---- Effects ----------------------------------------------------------------------------------
 
 @Composable
-private fun EffectsTab(state: LedState, status: LinkStatus, change: Change, editColours: () -> Unit, modifier: Modifier) {
-    val firmware = (status as? LinkStatus.Connected)?.firmware
+private fun EffectsTab(state: LedState, change: Change, editColors: () -> Unit, modifier: Modifier) {
+    val phase = animationPhase(state.speed)
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Effect.entries.chunked(4).forEach { row ->
-                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Effect.entries.chunked(2).forEach { row ->
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     row.forEach { effect ->
                         EffectTile(
-                            effect, state,
+                            effect, state, phase,
                             selected = effect == state.effect,
-                            supported = firmware?.supports(effect) != false,
                             onClick = { change { it.copy(effect = effect) } },
                             modifier = Modifier.weight(1f).fillMaxHeight(),
                         )
@@ -140,181 +195,166 @@ private fun EffectsTab(state: LedState, status: LinkStatus, change: Change, edit
                 }
             }
         }
-        Card(Modifier.width(380.dp).fillMaxHeight()) {
-            Column(
-                Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                val uses = state.effect.params
-                BrightnessSlider(state, change)
-                if (Param.SPEED in uses) {
-                    DashSlider("Speed", state.speed, 1..255, { v -> change { it.copy(speed = v) } }, format = { "$it / min" })
-                }
-                if (Param.INTENSITY in uses) {
-                    DashSlider(
-                        state.effect.intensityLabel, state.intensity, 0..255,
-                        { v -> change { it.copy(intensity = v) } }, format = ::percent,
-                    )
-                }
-                if (Param.DIRECTION in uses) {
-                    Segmented(
-                        listOf(false, true), state.reverse, { if (it) "Reverse" else "Forward" },
-                        { v -> change { it.copy(reverse = v) } }, Modifier.background(Dash.CardHigh, RoundedCornerShape(16.dp)),
-                    )
-                }
-                val colours = buildList {
-                    if (Param.COLOR1 in uses) add(state.color1)
-                    if (Param.COLOR2 in uses) add(state.color2)
-                }
-                if (colours.isNotEmpty() || Param.PALETTE in uses) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(64.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Dash.CardHigh)
-                            .clickable(role = Role.Button, onClick = editColours)
-                            .padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            if (colours.isEmpty()) "Palette" else if (colours.size == 1) "Colour" else "Colours",
-                            Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.Medium,
-                        )
-                        if (colours.isEmpty()) {
-                            Text(state.palette.title, fontSize = 18.sp, color = Dash.TextDim)
-                            Box(Modifier.size(72.dp, 36.dp).background(paletteBrush(state.palette, state), RoundedCornerShape(10.dp)))
-                        }
-                        colours.forEach { Box(Modifier.size(40.dp).background(rgb(it), CircleShape)) }
+        Card(Modifier.weight(1f).fillMaxHeight()) {
+            val uses = state.effect.params
+            Text(state.effect.title, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+            if (uses.isEmpty()) Text("The lights are off.", fontSize = 19.sp, color = Dash.TextDim)
+            if (Param.COLOR in uses || Param.PALETTE in uses) {
+                val palette = Param.PALETTE in uses
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(64.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Dash.CardHigh)
+                        .clickable(role = Role.Button, onClick = editColors)
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(if (palette) "Palette" else "Color", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.Medium)
+                    if (palette) {
+                        Text(state.palette.title, fontSize = 18.sp, color = Dash.TextDim)
+                        Box(Modifier.size(120.dp, 36.dp).background(paletteBrush(state.palette), RoundedCornerShape(10.dp)))
+                    } else {
+                        Box(Modifier.size(40.dp).background(rgb(state.color), CircleShape))
                     }
                 }
             }
+            if (Param.SPEED in uses) {
+                DashSlider("Speed", state.speed, SPEED_RANGE, { v -> change { it.copy(speed = v) } }, format = { "$it / min" })
+            }
+            if (Param.DEPTH in uses) {
+                DashSlider("Depth", state.depth, 0..255, { v -> change { it.copy(depth = v) } }, format = ::percent)
+            }
         }
     }
 }
 
+/** Position in the current cycle, 0 to 1, at [speed] cycles per minute. Same clock as the firmware. */
 @Composable
-private fun BrightnessSlider(state: LedState, change: Change) = DashSlider(
-    "Brightness", state.brightness, 0..255, { v -> change { it.copy(brightness = v) } }, format = ::percent,
-)
+private fun animationPhase(speed: Int): FloatState {
+    val phase = remember { mutableFloatStateOf(0f) }
+    val currentSpeed by rememberUpdatedState(speed)
+    LaunchedEffect(Unit) {
+        var last = withFrameNanos { it }
+        while (true) {
+            withFrameNanos { now ->
+                phase.floatValue = (phase.floatValue + (now - last) / 60e9f * currentSpeed) % 1f
+                last = now
+            }
+        }
+    }
+    return phase
+}
 
 @Composable
 private fun EffectTile(
-    effect: Effect, state: LedState, selected: Boolean, supported: Boolean, onClick: () -> Unit, modifier: Modifier,
+    effect: Effect, state: LedState, phase: FloatState, selected: Boolean, onClick: () -> Unit, modifier: Modifier,
 ) {
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(24.dp)
     Column(
         modifier
-            .alpha(if (supported) 1f else .35f)
             .clip(shape)
             .background(if (selected) Dash.Track else Dash.Card)
             .border(3.dp, if (selected) Dash.Blue else Color.Transparent, shape)
-            .selectable(selected, enabled = supported, role = Role.RadioButton, onClick = onClick)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.SpaceBetween,
+            .selectable(selected, role = Role.RadioButton, onClick = onClick)
+            .padding(20.dp),
     ) {
-        // A still picture of what the strip looks like.
-        Canvas(Modifier.fillMaxWidth().height(28.dp)) {
+        // The phase is only read while drawing, so the animation does not recompose anything.
+        Canvas(Modifier.fillMaxWidth().weight(1f)) {
             val radius = size.width / (SAMPLE_LEDS * 2.6f)
+            val color = previewColor(effect, state, phase.floatValue)
             for (i in 0 until SAMPLE_LEDS) {
                 val center = Offset((i + .5f) * size.width / SAMPLE_LEDS, size.height / 2)
-                val color = sampleLed(effect, state, i)
                 drawCircle(Dash.CardHigh, radius, center)
-                drawCircle(color.copy(alpha = color.alpha * .25f), radius * 1.5f, center)
+                drawCircle(color.copy(alpha = color.alpha * .25f), radius * 1.6f, center)
                 drawCircle(color, radius, center)
             }
         }
-        Text(effect.title, fontSize = 19.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        Text(effect.title, fontSize = 22.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 
-private const val SAMPLE_LEDS = 9
+private const val SAMPLE_LEDS = 7
 
-private fun sampleLed(effect: Effect, s: LedState, i: Int): Color {
-    val c1 = rgb(s.color1)
-    val c2 = rgb(s.color2)
-    val t = i / (SAMPLE_LEDS - 1f)
-    fun palette(position: Float) = paletteColors(s.palette, s).let {
-        val x = position.coerceIn(0f, 1f) * (it.size - 1)
-        lerp(it[x.toInt()], it[min(x.toInt() + 1, it.size - 1)], x % 1f)
-    }
-    return when (effect) {
-        Effect.STATIC -> c1
-        Effect.PULSE -> c1.copy(alpha = .15f + .85f * sin(t * PI).toFloat())
-        Effect.CYCLE_RGB -> listOf(Color.Red, Color.Green, Color(0xFF2060FF))[i / 3]
-        Effect.RAINBOW -> Color.hsv(t * 320, 1f, 1f)
-        Effect.PALETTE_FLOW -> palette(t)
-        Effect.GRADIENT -> lerp(c1, c2, t)
-        Effect.WIPE -> if (i < 5) c1 else c2
-        Effect.CHASE -> if (i % 3 == 0) c1 else c2
-        Effect.SCANNER -> c1.copy(alpha = floatArrayOf(0f, 0f, .15f, .45f, 1f, .45f, .15f, 0f, 0f)[i])
-        Effect.COMET -> c1.copy(alpha = if (i > 7) 0f else (i / 7f) * (i / 7f))
-        Effect.TWINKLE -> if (i == 1 || i == 4 || i == 7) c1 else c2
-        Effect.FIRE -> lerp(Color(0xFFFFE060), Color(0xFFB01000), t).copy(alpha = 1f - t * .7f)
-        Effect.WAVES -> palette(.5f + .5f * sin(t * 2 * PI).toFloat())
-        Effect.CONFETTI -> palette((i * 5 % SAMPLE_LEDS) / 8f).copy(alpha = if (i % 2 == 0) 1f else .15f)
-        Effect.JUGGLE -> palette(t).copy(alpha = floatArrayOf(.3f, 1f, 0f, .3f, 1f, 0f, 0f, .3f, 1f)[i])
-        Effect.STROBE -> if (i % 4 == 0) c1 else Color.Transparent
+/** The same formulas as firmware/src/effects.cpp. */
+private fun previewColor(effect: Effect, s: LedState, phase: Float): Color = when (effect) {
+    Effect.OFF -> Color.Transparent
+    Effect.STATIC -> rgb(s.color)
+    Effect.PULSE -> rgb(s.color).copy(alpha = 1f - s.depth / 255f * (1f + cos(phase * 2 * PI.toFloat())) / 2f)
+    Effect.CYCLE -> {
+        val position = phase * 16
+        val entry = position.toInt()
+        lerp(rgb(s.palette.colors[entry % 16]), rgb(s.palette.colors[(entry + 1) % 16]), position - entry)
     }
 }
 
-private fun paletteColors(palette: Palette, s: LedState) =
-    if (palette == Palette.CUSTOM) listOf(rgb(s.color1), rgb(s.color2)) else palette.swatch.map(::rgb)
+private fun paletteBrush(palette: Palette) = Brush.horizontalGradient((palette.colors + palette.colors[0]).map(::rgb))
 
-private fun paletteBrush(palette: Palette, s: LedState) = Brush.horizontalGradient(paletteColors(palette, s))
+// ---- Color -----------------------------------------------------------------------------------
 
-// ---- Colour -----------------------------------------------------------------------------------
-
+/** In order of hue, one every 30 degrees plus amber, and white. */
 private val PRESETS = listOf(
-    0xFFFFFF, 0xFF8C32, 0xFF0000, 0xFF4000, 0xFFB000, 0xFFFF00,
-    0x00FF00, 0x00FF90, 0x00FFFF, 0x0050FF, 0x8000FF, 0xFF0080,
+    "Red" to 0xFF0000, "Orange" to 0xFF8000, "Amber" to 0xFFBF00, "Yellow" to 0xFFFF00, "Lime" to 0x80FF00,
+    "Green" to 0x00FF00, "Mint" to 0x00FF80, "Cyan" to 0x00FFFF, "Azure" to 0x0080FF, "Blue" to 0x0000FF,
+    "Violet" to 0x8000FF, "Magenta" to 0xFF00FF, "Rose" to 0xFF0080, "White" to 0xFFFFFF,
 )
 
 @Composable
-private fun ColourTab(state: LedState, change: Change, modifier: Modifier) {
-    var second by rememberSaveable { mutableStateOf(false) }
-    val current = if (second) state.color2 else state.color1
-    val setColour = { c: Int -> change { if (second) it.copy(color2 = c) else it.copy(color1 = c) } }
+private fun ColorTab(state: LedState, change: Change, modifier: Modifier) {
+    val setColor = { c: Int -> change { it.copy(color = c) } }
 
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
         Card(Modifier.width(430.dp).fillMaxHeight()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Chip("Colour 1", !second, { second = false }, Modifier.weight(1f), rgb(state.color1))
-                Chip("Colour 2", second, { second = true }, Modifier.weight(1f), rgb(state.color2))
-            }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                ColourWheel(current, setColour, Modifier.size(390.dp))
+                ColorWheel(state.color, setColor, Modifier.fillMaxHeight().aspectRatio(1f))
+            }
+            CHANNELS.forEach { (name, shift, fill) ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(name.take(1), Modifier.width(32.dp), fontSize = 19.sp, fontWeight = FontWeight.Medium)
+                    SliderTrack(
+                        name, state.color.channel(shift), 0..255,
+                        { v -> change { it.copy(color = it.color.withChannel(shift, v)) } }, Modifier.weight(1f), fill,
+                    )
+                    Text(
+                        "${state.color.channel(shift)}", Modifier.width(48.dp),
+                        fontSize = 19.sp, color = Dash.TextDim, textAlign = TextAlign.End,
+                    )
+                }
             }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(20.dp)) {
             Card(Modifier.fillMaxWidth()) {
-                PRESETS.chunked(6).forEach { row ->
-                    Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
-                        row.forEach { c ->
-                            Box(
-                                Modifier
-                                    .size(64.dp)
-                                    .border(3.dp, if (c == current) Dash.Blue else Color.Transparent, CircleShape)
-                                    .padding(7.dp)
-                                    .clip(CircleShape)
-                                    .background(rgb(c))
-                                    .clickable(role = Role.Button) { setColour(c) }
-                                    .semantics { contentDescription = "#%06X".format(c) },
-                            )
+                PRESETS.chunked(7).forEach { row ->
+                    Row(Modifier.fillMaxWidth()) {
+                        row.forEach { (name, c) ->
+                            Column(
+                                Modifier.weight(1f).clickable(role = Role.Button) { setColor(c) },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(64.dp)
+                                        .border(3.dp, if (c == state.color) Dash.Blue else Color.Transparent, CircleShape)
+                                        .padding(7.dp)
+                                        .background(rgb(c), CircleShape),
+                                )
+                                Text(name, fontSize = 15.sp, maxLines = 1)
+                            }
                         }
                     }
                 }
             }
             Card(Modifier.fillMaxWidth().weight(1f)) {
-                Label("Palette", value = if (Param.PALETTE in state.effect.params) "" else "Not used by ${state.effect.title}")
-                Palette.entries.chunked(3).forEach { row ->
+                Label("Palette", value = if (Param.PALETTE in state.effect.params) "" else "Used by ${Effect.CYCLE.title}")
+                Palette.entries.chunked(2).forEach { row ->
                     Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        row.forEach { p -> PaletteTile(p, state, Modifier.weight(1f)) { change { it.copy(palette = p) } } }
+                        row.forEach { p ->
+                            PaletteTile(p, p == state.palette, Modifier.weight(1f)) { change { it.copy(palette = p) } }
+                        }
                     }
-                }
-                SwitchRow("Smooth blending", "Fade between palette colours", state.blend) { v ->
-                    change { it.copy(blend = v) }
                 }
             }
         }
@@ -322,34 +362,34 @@ private fun ColourTab(state: LedState, change: Change, modifier: Modifier) {
 }
 
 @Composable
-private fun PaletteTile(palette: Palette, state: LedState, modifier: Modifier, onClick: () -> Unit) {
+private fun PaletteTile(palette: Palette, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val shape = RoundedCornerShape(14.dp)
-    val selected = palette == state.palette
     Box(
         modifier
             .fillMaxHeight()
             .clip(shape)
-            .background(paletteBrush(palette, state))
+            .background(paletteBrush(palette))
             .border(3.dp, if (selected) Color.White else Color.Transparent, shape)
             .selectable(selected, role = Role.RadioButton, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             palette.title,
-            Modifier.background(Color(0x99000000), CircleShape).padding(horizontal = 12.dp, vertical = 2.dp),
-            fontSize = 16.sp, fontWeight = FontWeight.Medium,
+            // Tall enough for the corners not to join into a pill.
+            Modifier.background(Color(0x99000000), shape).padding(horizontal = 18.dp, vertical = 11.dp),
+            fontSize = 18.sp, fontWeight = FontWeight.Medium,
         )
     }
 }
 
-/** Hue around, saturation outwards. Brightness has its own slider, so colours are always at full value. */
+/** Hue around, saturation outwards, always at full value: darker colors need the RGB sliders. */
 @Composable
-private fun ColourWheel(rgb: Int, onChange: (Int) -> Unit, modifier: Modifier) {
+private fun ColorWheel(rgb: Int, onChange: (Int) -> Unit, modifier: Modifier) {
     val hues = remember { List(13) { Color.hsv(it * 30f % 360f, 1f, 1f) } }
     Canvas(
         modifier
             .clip(CircleShape)
-            .semantics { contentDescription = "Colour wheel" }
+            .semantics { contentDescription = "Color wheel" }
             .touchAnywhere { p, size ->
                 val x = p.x - size.width / 2
                 val y = p.y - size.height / 2
@@ -371,85 +411,87 @@ private fun ColourWheel(rgb: Int, onChange: (Int) -> Unit, modifier: Modifier) {
     }
 }
 
-// ---- Strip setup ------------------------------------------------------------------------------
+// ---- Setup ------------------------------------------------------------------------------------
 
 @Composable
-private fun StripTab(
-    state: LedState, status: LinkStatus, change: Change, save: suspend () -> Boolean, modifier: Modifier,
+private fun SetupTab(
+    state: LedState, connected: LinkStatus.Connected?, change: Change, controller: LedController, modifier: Modifier,
 ) {
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-        Column(
-            Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
-            Card(Modifier.fillMaxWidth()) {
-                Label("White balance", value = "#%06X".format(state.correction))
-                Correction.entries.forEach { c ->
-                    Chip(c.title, c.rgb == state.correction, { change { it.copy(correction = c.rgb) } }, Modifier.fillMaxWidth(), rgb(c.rgb))
-                }
-                ChannelSlider("Red", 16, Dash.Red, state, change)
-                ChannelSlider("Green", 8, Dash.Green, state, change)
-                ChannelSlider("Blue", 0, Dash.Blue, state, change)
-            }
-            Card(Modifier.fillMaxWidth()) {
-                Label("Colour temperature")
-                Temperature.entries.chunked(2).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        row.forEach { t ->
-                            Chip(
-                                t.title, t.rgb == state.temperature,
-                                { change { it.copy(temperature = t.rgb) } }, Modifier.weight(1f), rgb(t.rgb),
-                            )
-                        }
-                        if (row.size == 1) Spacer(Modifier.weight(1f))
-                    }
+    Column(modifier, verticalArrangement = Arrangement.SpaceBetween) {
+        Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            Card(Modifier.weight(1f)) {
+                CardTitle("White balance")
+                CHANNELS.forEach { (name, shift, fill) ->
+                    DashSlider(
+                        name, state.correction.channel(shift), 0..255,
+                        { v -> change { it.copy(correction = it.correction.withChannel(shift, v)) } }, fill = fill,
+                    )
                 }
             }
-        }
-        Column(
-            Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
-            Card(Modifier.fillMaxWidth()) {
-                BrightnessSlider(state, change)
+            Card(Modifier.weight(1f)) {
+                CardTitle("Light settings")
                 DashSlider(
-                    "Current limit (5 V)", state.maxMilliamps, 0..10_000,
-                    { v -> change { it.copy(maxMilliamps = v) } }, step = 100,
-                    format = { if (it == 0) "Unlimited" else "%.1f A".format(it / 1000f) },
+                    "Brightness", state.brightness, 0..255,
+                    { v -> change { it.copy(brightness = v) } }, format = ::percent,
+                )
+                DashSlider(
+                    "Temperature", kelvinToPosition(state.kelvin), 0..SLIDER_STEPS,
+                    { p -> change { it.copy(kelvin = positionToKelvin(p)) } },
+                    format = { "${state.kelvin} K" },
                 )
                 DashSlider(
                     "Gamma", state.gamma10, 10..30, { v -> change { it.copy(gamma10 = v) } },
                     format = { if (it == 10) "Off" else "%.1f".format(it / 10f) },
                 )
-                DashSlider(
-                    "Max refresh rate", state.maxRefreshHz, 0..400, { v -> change { it.copy(maxRefreshHz = v) } }, step = 10,
-                    format = { if (it == 0) "Unlimited" else "$it Hz" },
-                )
-                SwitchRow("Dithering", "Smoother colours at low brightness", state.dither) { v ->
-                    change { it.copy(dither = v) }
-                }
             }
-            Card(Modifier.fillMaxWidth()) {
-                val scope = rememberCoroutineScope()
-                var result by remember { mutableStateOf("Used by the controller before Android has started") }
-                var saving by remember { mutableStateOf(false) }
-                Label("Power-on default")
-                Text(result, fontSize = 16.sp, color = Dash.TextDim)
-                DashButton("Save current settings", {
-                    scope.launch {
-                        saving = true
-                        result = if (save()) "Saved on the controller" else "The controller did not confirm, try again"
-                        saving = false
-                    }
-                }, Modifier.fillMaxWidth(), enabled = status is LinkStatus.Connected && !saving)
-            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            TestButton(connected?.firmware?.ledCount ?: 0, controller, Modifier.weight(1f))
+            FlashButton(connected != null && state.toBytes().toList() != connected.saved, controller::flash, Modifier.weight(1f))
         }
     }
 }
 
 @Composable
-private fun ChannelSlider(name: String, shift: Int, color: Color, state: LedState, change: Change) = DashSlider(
-    name, state.correction shr shift and 0xFF, 0..255,
-    { v -> change { it.copy(correction = it.correction and (0xFF shl shift).inv() or (v shl shift)) } },
-    fill = color,
-)
+private fun CardTitle(text: String) = Text(text, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+
+@Composable
+private fun TestButton(ledCount: Int, controller: LedController, modifier: Modifier) {
+    val tested by controller.testedLed.collectAsState()
+    DisposableEffect(controller) { onDispose { controller.stopTest() } }
+    val led = tested
+    val progress by animateFloatAsState(if (led == null || ledCount == 0) 0f else (led + 1f) / ledCount, label = "test")
+    DashButton(
+        if (led == null) "Test individual LEDs" else "LED ${led + 1} of $ledCount · Tap to stop",
+        { if (led == null) controller.startTest(ledCount) else controller.stopTest() },
+        modifier, enabled = ledCount > 0, color = Dash.Grey, progress = progress,
+    )
+}
+
+@Composable
+private fun FlashButton(changed: Boolean, flash: suspend () -> Boolean, modifier: Modifier) {
+    val scope = rememberCoroutineScope()
+    var result by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    DashButton(result ?: "Flash current settings", {
+        scope.launch {
+            busy = true
+            result = if (flash()) "Flashed" else "Not confirmed, try again"
+            delay(2000)
+            result = null
+            busy = false
+        }
+    }, modifier, enabled = changed && !busy)
+}
+
+// The slider is linear in 1/kelvin, which gives the warm end, where the tint changes fastest, more room.
+private const val SLIDER_STEPS = 1000
+private val WARMEST = 1f / KELVIN_RANGE.first
+private val COOLEST = 1f / KELVIN_RANGE.last
+
+private fun kelvinToPosition(kelvin: Int) = ((WARMEST - 1f / kelvin) / (WARMEST - COOLEST) * SLIDER_STEPS).roundToInt()
+
+private fun positionToKelvin(position: Int): Int {
+    val kelvin = 1f / (WARMEST - (WARMEST - COOLEST) * position / SLIDER_STEPS)
+    return ((kelvin / 100).roundToInt() * 100).coerceIn(KELVIN_RANGE)
+}

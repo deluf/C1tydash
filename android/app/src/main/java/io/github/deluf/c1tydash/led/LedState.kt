@@ -1,26 +1,18 @@
 package io.github.deluf.c1tydash.led
 
-/** Which knobs an effect reacts to; the UI only shows the relevant ones. */
-enum class Param { COLOR1, COLOR2, PALETTE, SPEED, INTENSITY, DIRECTION }
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
-/** Effects rendered by the firmware. The ids are part of the protocol: never renumber them. */
-enum class Effect(val id: Int, val title: String, val intensityLabel: String, vararg params: Param) {
-    STATIC(0, "Static", "", Param.COLOR1),
-    PULSE(1, "Pulse", "Depth", Param.COLOR1, Param.SPEED, Param.INTENSITY),
-    CYCLE_RGB(2, "Cycle RGB", "", Param.SPEED),
-    RAINBOW(3, "Rainbow", "Density", Param.SPEED, Param.INTENSITY, Param.DIRECTION),
-    PALETTE_FLOW(4, "Palette flow", "Density", Param.PALETTE, Param.SPEED, Param.INTENSITY, Param.DIRECTION),
-    GRADIENT(5, "Gradient", "", Param.COLOR1, Param.COLOR2),
-    WIPE(6, "Colour wipe", "", Param.COLOR1, Param.COLOR2, Param.SPEED, Param.DIRECTION),
-    CHASE(7, "Chase", "Spacing", Param.COLOR1, Param.COLOR2, Param.SPEED, Param.INTENSITY, Param.DIRECTION),
-    SCANNER(8, "Scanner", "Tail", Param.COLOR1, Param.SPEED, Param.INTENSITY),
-    COMET(9, "Comet", "Tail", Param.COLOR1, Param.SPEED, Param.INTENSITY, Param.DIRECTION),
-    TWINKLE(10, "Twinkle", "Density", Param.COLOR1, Param.COLOR2, Param.SPEED, Param.INTENSITY),
-    FIRE(11, "Fire", "Sparks", Param.SPEED, Param.INTENSITY, Param.DIRECTION),
-    WAVES(12, "Waves", "Height", Param.PALETTE, Param.SPEED, Param.INTENSITY),
-    CONFETTI(13, "Confetti", "Density", Param.PALETTE, Param.SPEED, Param.INTENSITY),
-    JUGGLE(14, "Juggle", "Tail", Param.PALETTE, Param.SPEED, Param.INTENSITY),
-    STROBE(15, "Strobe", "", Param.COLOR1, Param.SPEED);
+/** Which knobs an effect reacts to; the UI only shows the relevant ones. */
+enum class Param { COLOR, PALETTE, SPEED, DEPTH }
+
+/** Effects rendered by the firmware. The ids are part of the protocol. */
+enum class Effect(val id: Int, val title: String, vararg params: Param) {
+    OFF(0, "Off"),
+    STATIC(1, "Static", Param.COLOR),
+    PULSE(2, "Pulse", Param.COLOR, Param.SPEED, Param.DEPTH),
+    CYCLE(3, "Cycle", Param.PALETTE, Param.SPEED);
 
     val params: Set<Param> = params.toSet()
 
@@ -29,73 +21,68 @@ enum class Effect(val id: Int, val title: String, val intensityLabel: String, va
     }
 }
 
-/** FastLED's predefined palettes, plus one built from the two selected colours. [swatch] is only for the UI. */
-enum class Palette(val id: Int, val title: String, vararg val swatch: Int) {
-    RAINBOW(0, "Rainbow", 0xFF0000, 0xFFFF00, 0x00FF00, 0x00FFFF, 0x0000FF, 0xFF00FF),
-    STRIPES(1, "Stripes", 0xFF0000, 0x000000, 0xABAB00, 0x000000, 0x00AB55, 0x000000, 0x5500AB),
-    CLOUD(2, "Cloud", 0x0000FF, 0x00008B, 0x87CEEB, 0xFFFFFF),
-    LAVA(3, "Lava", 0x000000, 0x8B0000, 0xFF0000, 0xFFA500, 0xFFFFFF),
-    OCEAN(4, "Ocean", 0x191970, 0x00008B, 0x2E8B57, 0x00FFFF, 0x87CEFA),
-    FOREST(5, "Forest", 0x006400, 0x556B2F, 0x228B22, 0x7CFC00, 0x66CDAA),
-    PARTY(6, "Party", 0x5500AB, 0xB5004B, 0xE81700, 0xABAB00, 0xAB5500, 0x7F0081),
-    HEAT(7, "Heat", 0x000000, 0xFF0000, 0xFFFF00, 0xFFFFFF),
-    CUSTOM(8, "My colours");
+/**
+ * The palettes of the firmware, which only receives the id. [colors] is a copy of its 16 entries for the UI;
+ * after the last one it starts over.
+ */
+enum class Palette(val id: Int, val title: String, vararg val colors: Int) {
+    RAINBOW(
+        0, "Rainbow",
+        0xFF0000, 0xD52A00, 0xAB5500, 0xAB7F00, 0xABAB00, 0x56D500, 0x00FF00, 0x00D52A,
+        0x00AB55, 0x0056AA, 0x0000FF, 0x2A00D5, 0x5500AB, 0x7F0081, 0xAB0055, 0xD5002B,
+    ),
+    LAVA(
+        1, "Lava",
+        0x400000, 0x680000, 0x900000, 0xB80800, 0xE01800, 0xFF3000, 0xFF5800, 0xFF8000,
+        0xFFA000, 0xFF8000, 0xFF5800, 0xFF3000, 0xE01800, 0xB80800, 0x900000, 0x680000,
+    ),
+    FOREST(
+        2, "Forest",
+        0x5A3200, 0x5C3C00, 0x5C4800, 0x585400, 0x4E6000, 0x426C00, 0x367600, 0x2A8000,
+        0x208A08, 0x2A8000, 0x367600, 0x426C00, 0x4E6000, 0x585400, 0x5C4800, 0x5C3C00,
+    ),
+    BEIGE(
+        3, "Beige",
+        0x96643C, 0xA2734B, 0xAE825A, 0xBA9169, 0xC6A078, 0xD1AF87, 0xDDBE96, 0xE9CDA5,
+        0xF5DCB4, 0xE9CDA5, 0xDDBE96, 0xD1AF87, 0xC6A078, 0xBA9169, 0xAE825A, 0xA2734B,
+    );
 
     companion object {
         fun of(id: Int) = entries.firstOrNull { it.id == id } ?: RAINBOW
     }
 }
 
-/** FastLED `LEDColorCorrection` values. */
-enum class Correction(val title: String, val rgb: Int) {
-    LED_STRIP("LED strip (SMD5050)", 0xFFB0F0),
-    PIXEL_STRING("Pixel string (8 mm)", 0xFFE08C),
-    NONE("None", 0xFFFFFF),
+val SPEED_RANGE = 1..50
+val KELVIN_RANGE = 1900..20000
+
+/** 0xRRGGBB tint of a black body at [kelvin] (Tanner Helland's approximation). 6600 K is neutral. */
+fun kelvinToRgb(kelvin: Int): Int {
+    val t = kelvin / 100.0
+    fun channel(v: Double) = v.roundToInt().coerceIn(0, 255)
+    val red = if (t <= 66) 255 else channel(329.698727446 * (t - 60).pow(-0.1332047592))
+    val green = channel(if (t <= 66) 99.4708025861 * ln(t) - 161.1195681661 else 288.1221695283 * (t - 60).pow(-0.0755148492))
+    val blue = when {
+        t >= 66 -> 255
+        t <= 19 -> 0
+        else -> channel(138.5177312231 * ln(t - 10) - 305.0447927307)
+    }
+    return (red shl 16) or (green shl 8) or blue
 }
 
-/** FastLED `ColorTemperature` values. DirectSunlight is identical to "uncorrected". */
-enum class Temperature(val title: String, val rgb: Int) {
-    NONE("Neutral 6000K", 0xFFFFFF),
-    CANDLE("Candle 1900K", 0xFF9329),
-    TUNGSTEN_40W("Tungsten 2600K", 0xFFC58F),
-    TUNGSTEN_100W("Tungsten 2850K", 0xFFD6AA),
-    HALOGEN("Halogen 3200K", 0xFFF1E0),
-    CARBON_ARC("Carbon arc 5200K", 0xFFFAF4),
-    HIGH_NOON("High noon 5400K", 0xFFFFFB),
-    OVERCAST("Overcast 7000K", 0xC9E2FF),
-    BLUE_SKY("Blue sky 20000K", 0x409CFF),
-    WARM_FLUO("Warm fluorescent", 0xFFF4E5),
-    STANDARD_FLUO("Std fluorescent", 0xF4FFFA),
-    COOL_FLUO("Cool fluorescent", 0xD4EBFF),
-    FULL_FLUO("Full spectrum", 0xFFF4F2),
-    GROW_LIGHT("Grow light", 0xFFEFF7),
-    BLACK_LIGHT("Black light", 0xA700FF),
-    MERCURY("Mercury vapor", 0xD8F7FF),
-    SODIUM("Sodium vapor", 0xFFD1B2),
-    METAL_HALIDE("Metal halide", 0xF2FCFF),
-    HP_SODIUM("HP sodium", 0xFFB74C),
-}
-
-/** Everything the app can ask the strip to do. Colours are 0xRRGGBB. */
+/** Everything the app can ask the strip to do. Colors are 0xRRGGBB. */
 data class LedState(
-    val power: Boolean = true,
     val brightness: Int = 128,
-    val color1: Int = 0xFF8C32,
-    val color2: Int = 0x0050FF,
+    val color: Int = 0xFFFFFF,
     val effect: Effect = Effect.STATIC,
-    val speed: Int = 30,
-    val intensity: Int = 128,
-    val reverse: Boolean = false,
+    /** Cycles per minute. */
+    val speed: Int = 10,
+    /** Of [Effect.PULSE], 0 to 255. */
+    val depth: Int = 204,
     val palette: Palette = Palette.RAINBOW,
-    val blend: Boolean = true,
-    val correction: Int = Correction.LED_STRIP.rgb,
-    val temperature: Int = Temperature.NONE.rgb,
-    val dither: Boolean = true,
+    /** White balance. */
+    val correction: Int = 0xFFFFFF,
+    /** Color temperature in kelvin. */
+    val kelvin: Int = 5000,
     /** Gamma x10; 10 means no gamma correction. */
     val gamma10: Int = 10,
-    val volts: Int = 5,
-    /** Current budget for FastLED's power limiter, 0 = unlimited. */
-    val maxMilliamps: Int = 2000,
-    /** 0 = unlimited. */
-    val maxRefreshHz: Int = 0,
 )

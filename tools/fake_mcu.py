@@ -10,11 +10,12 @@ import random
 import socket
 
 FIELDS = [  # command, name, offset in SET_ALL, size
-    (0x10, "power", 0, 1), (0x11, "brightness", 1, 1), (0x12, "color1", 2, 3), (0x13, "color2", 5, 3),
-    (0x14, "effect", 8, 1), (0x15, "speed", 9, 1), (0x16, "intensity", 10, 1), (0x17, "direction", 11, 1),
-    (0x18, "palette", 12, 1), (0x19, "blend", 13, 1), (0x1A, "correction", 14, 3), (0x1B, "temperature", 17, 3),
-    (0x1C, "dither", 20, 1), (0x1D, "gamma", 21, 1), (0x1E, "power_limit", 22, 3), (0x1F, "max_refresh", 25, 2),
+    (0x10, "brightness", 0, 1), (0x11, "color", 1, 3), (0x12, "effect", 4, 1), (0x13, "speed", 5, 1),
+    (0x14, "depth", 6, 1), (0x15, "palette", 7, 1),
+    (0x16, "correction", 8, 3), (0x17, "temperature", 11, 3), (0x18, "gamma", 14, 1),
 ]
+LED_COUNT = 4
+STATE_SIZE = 15
 OK, UNKNOWN_CMD, BAD_LENGTH = 0, 1, 2
 
 
@@ -34,22 +35,29 @@ def frame(seq, cmd, payload):
 
 class Mcu:
     def __init__(self):
-        self.state = bytearray(27)
+        self.state = bytearray(STATE_SIZE)
+        self.saved = bytes(STATE_SIZE)
         self.synced = False
 
     def handle(self, cmd, payload):
         if cmd == 0x01:
-            return bytes([OK, 1, 0, 1, self.synced]) + (0xFFFF).to_bytes(4, "little")
+            return bytes([OK, 5, 0, 1, self.synced, LED_COUNT])
         if cmd == 0x02:
+            self.saved = bytes(self.state)
             print("SAVE", flush=True)
             return bytes([OK])
         if cmd == 0x03:
-            if len(payload) != 27:
+            if len(payload) != STATE_SIZE:
                 return bytes([BAD_LENGTH])
             self.state[:] = payload
             self.synced = True
             print("SET_ALL", {n: payload[o:o + s].hex() for _, n, o, s in FIELDS}, flush=True)
             return bytes([OK])
+        if cmd == 0x04:
+            print("TEST_LED", "end" if payload == b"\xFF" else payload.hex(), flush=True)
+            return bytes([OK])
+        if cmd == 0x05:
+            return bytes([OK]) + self.saved
         for code, name, offset, size in FIELDS:
             if code == cmd:
                 if len(payload) != size:

@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,6 +23,8 @@ private class FakeMcu : SerialTransport {
     private val out = LinkedBlockingQueue<ByteArray>()
     val seen = CopyOnWriteArrayList<Int>()
     @Volatile var state = ByteArray(STATE_SIZE)
+    @Volatile var saved = ByteArray(STATE_SIZE)
+    val tested = CopyOnWriteArrayList<Int>()
     @Volatile var synced = false
     @Volatile var protocol = PROTOCOL_VERSION
     @Volatile var dropRequest: (Int) -> Boolean = { false }
@@ -36,9 +39,11 @@ private class FakeMcu : SerialTransport {
         val status: Byte = if (f.cmd == reject) 3 else 0
         var reply = byteArrayOf(status)
         when (f.cmd) {
-            Cmd.HELLO -> reply = byteArrayOf(0, protocol.toByte(), 1, 2, if (synced) 1 else 0, -1, -1, 0, 0)
+            Cmd.HELLO -> reply = byteArrayOf(0, protocol.toByte(), 1, 2, if (synced) 1 else 0, 4)
             Cmd.SET_ALL -> { state = f.payload; synced = true }
-            Cmd.SAVE -> Unit
+            Cmd.SAVE -> saved = state
+            Cmd.GET_SAVED -> reply += saved
+            Cmd.TEST_LED -> tested += f.payload[0].toInt() and 0xFF
             else -> if (status == 0.toByte()) {
                 state = state.copyOf().also { f.payload.copyInto(it, Field.entries.first { e -> e.cmd == f.cmd }.offset) }
             }
@@ -69,11 +74,11 @@ class LedLinkTest {
         test(mcu) {
             until { status.value is LinkStatus.Connected }
             assertTrue(mcu.matches())
-            set(LedState(brightness = 10, effect = Effect.FIRE))
+            set(LedState(brightness = 10, effect = Effect.PULSE))
             until { mcu.matches() }
             assertEquals(
                 listOf(Field.BRIGHTNESS.cmd, Field.EFFECT.cmd),
-                mcu.seen.filter { it != Cmd.HELLO && it != Cmd.SET_ALL },
+                mcu.seen.filter { it !in listOf(Cmd.HELLO, Cmd.SET_ALL, Cmd.GET_SAVED) },
             )
         }
     }
@@ -82,7 +87,7 @@ class LedLinkTest {
         val mcu = FakeMcu().apply { dropRequest = { it % 3 == 0 }; dropReply = { it % 4 == 1 } }
         test(mcu) {
             until { status.value is LinkStatus.Connected }
-            for (b in 0..100) { set(LedState(brightness = b, speed = 255 - b)); delay(1) }
+            for (b in 0..100) { set(LedState(brightness = b, speed = 1 + b % 50)); delay(1) }
             until { mcu.matches() }
         }
     }
@@ -97,20 +102,37 @@ class LedLinkTest {
         }
     }
 
-    @Test fun reportsRejectedSettingWithoutGettingStuck() {
-        val mcu = FakeMcu().apply { reject = Field.GAMMA.cmd }
+    @Test fun skipsRejectedSettingWithoutGettingStuck() {
+        val mcu = FakeMcu().apply { reject = Field.BRIGHTNESS.cmd }
         test(mcu) {
             until { status.value is LinkStatus.Connected }
-            set(LedState(gamma10 = 22, maxRefreshHz = 100))
-            until { (status.value as? LinkStatus.Connected)?.rejected == Field.GAMMA }
-            until { Field.MAX_REFRESH.cmd in mcu.seen }
-            assertEquals(1, mcu.seen.count { it == Field.GAMMA.cmd })
+            set(LedState(brightness = 10, gamma10 = 22))
+            until { Field.GAMMA.cmd in mcu.seen }
+            assertEquals(1, mcu.seen.count { it == Field.BRIGHTNESS.cmd })
         }
     }
 
-    @Test fun saveIsConfirmed() = test(FakeMcu()) {
-        until { status.value is LinkStatus.Connected }
-        assertTrue(link.save())
+    @Test fun knowsWhatIsSavedOnTheDevice() {
+        val mcu = FakeMcu()
+        fun saved() = (status.value as? LinkStatus.Connected)?.saved?.toByteArray()
+        test(mcu) {
+            until { status.value is LinkStatus.Connected }
+            assertArrayEquals(ByteArray(STATE_SIZE), saved())
+            set(LedState(brightness = 77))
+            assertTrue(link.save())
+            assertArrayEquals(desired.value.toBytes(), saved())
+            assertArrayEquals(desired.value.toBytes(), mcu.saved)
+        }
+    }
+
+    @Test fun testsLeds() {
+        val mcu = FakeMcu()
+        test(mcu) {
+            until { status.value is LinkStatus.Connected }
+            assertTrue(link.testLed(3))
+            assertTrue(link.testLed(NO_LED))
+            assertEquals(listOf(3, NO_LED), mcu.tested)
+        }
     }
 
     @Test fun refusesOtherProtocolVersions() {

@@ -11,6 +11,12 @@ void pollSerial();
 bool serialIdle();
 
 // Implemented by main.cpp
+constexpr uint8_t NO_LED = 0xFF;
+extern const uint8_t ledCount;
 extern Settings settings;
 void applySettings(const Settings& next);
 void saveSettings();
+/** What the strip shows after a power-on. */
+Settings savedSettings();
+/** Lights only one LED, or goes back to the effect with NO_LED. */
+void testLed(uint8_t led);

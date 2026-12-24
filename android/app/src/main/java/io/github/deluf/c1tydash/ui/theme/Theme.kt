@@ -19,9 +19,12 @@ object Dash {
     val Text = Color.White
     val TextDim = Color(0xFFA1A1A8)
     val Blue = Color(0xFF0A84FF)
+    val BlueBright = Color(0xFF2B95FF)
+    val Grey = Color(0xFF545458)
     val Green = Color(0xFF30D158)
     val Orange = Color(0xFFFF9F0A)
     val Red = Color(0xFFFF453A)
+    val RedDark = Color(0xFF4A1512)
 }
 
 /**

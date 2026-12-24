@@ -11,6 +11,8 @@ import androidx.core.content.edit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -19,6 +21,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 
@@ -50,7 +53,10 @@ class LedController(private val context: Context) {
         scope.launch { connectForever() }
         scope.launch {
             _state.debounce(300).collect { s ->
-                prefs.edit { putString(KEY, s.toBytes().joinToString("") { "%02x".format(it) }) }
+                prefs.edit {
+                    putString(KEY, s.toBytes().joinToString("") { "%02x".format(it) })
+                    putInt(KELVIN_KEY, s.kelvin)
+                }
             }
         }
     }
@@ -60,7 +66,32 @@ class LedController(private val context: Context) {
         link.stateChanged()
     }
 
-    suspend fun saveAsPowerOnDefault() = link.save()
+    /** Makes the current settings the ones the strip starts with; false if the firmware did not confirm. */
+    suspend fun flash() = link.save()
+
+    private val _testedLed = MutableStateFlow<Int?>(null)
+    /** The LED that [startTest] is showing, if any. */
+    val testedLed: StateFlow<Int?> = _testedLed
+    private var test: Job? = null
+
+    /** Lights the LEDs one at a time. To be called from the main thread, like [stopTest]. */
+    fun startTest(ledCount: Int) {
+        if (test?.isActive == true) return
+        test = scope.launch {
+            try {
+                for (led in 0 until ledCount) {
+                    if (!link.testLed(led)) break
+                    _testedLed.value = led
+                    delay(TEST_MS)
+                }
+            } finally {
+                _testedLed.value = null
+                withContext(NonCancellable) { link.testLed(NO_LED) }
+            }
+        }
+    }
+
+    fun stopTest() { test?.cancel() }
 
     /** Shows the USB permission dialog again after it was dismissed. */
     fun retryPermission() {
@@ -107,12 +138,15 @@ class LedController(private val context: Context) {
 
     private fun load(): LedState {
         val hex = prefs.getString(KEY, null) ?: return LedState()
-        return runCatching { ledStateFromBytes(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()) }
+        val kelvin = prefs.getInt(KELVIN_KEY, LedState().kelvin)
+        return runCatching { ledStateFromBytes(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), kelvin) }
             .getOrNull() ?: LedState()
     }
 
     private companion object {
         const val TAG = "LedController"
         const val KEY = "state_v$PROTOCOL_VERSION"
+        const val KELVIN_KEY = "kelvin"
+        const val TEST_MS = 3000L
     }
 }

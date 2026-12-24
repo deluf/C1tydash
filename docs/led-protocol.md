@@ -1,12 +1,12 @@
-# LED protocol, version 1
+# LED protocol, version 5
 
 Link between the dashboard app (host) and the LED microcontroller (device).
 
 - UART over USB, **115200 baud, 8N1**, no flow control. Binary frames.
 - The app always asks, the device always answers. The device never sends anything unrequested.
 - The app is the source of truth: it stores all settings and sends them again after every connection or
-  device reboot. The device applies them to the whole strip and does not need to report its LED count.
-- Multi-byte integers are little-endian. Colours are three bytes: R, G, B.
+  device reboot. The device applies them to the whole strip.
+- Multi-byte integers are little-endian. Colors are three bytes: R, G, B.
 
 ## Frame
 
@@ -19,7 +19,7 @@ Link between the dashboard app (host) and the LED microcontroller (device).
 | 4… | PAYLOAD | LEN bytes |
 | last | CRC | CRC-8 of LEN, SEQ, CMD and PAYLOAD: polynomial `0x07`, init `0x00` (CRC-8/SMBUS) |
 
-The longest frame is 37 bytes, and the longest one used today is 32 bytes (2.8 ms on the wire).
+The longest frame is 37 bytes, and the longest one used today is 21 bytes (1.8 ms on the wire).
 
 `0xA5` may also appear inside a frame. The receiver should discard a partial frame after 20 ms without
 new bytes, and ignore frames with a wrong CRC or LEN > 32 **without replying**.
@@ -47,14 +47,20 @@ Every valid request gets a reply whose first payload byte is a status:
 
 | CMD | Name | Request payload | Reply payload |
 |---|---|---|---|
-| `0x01` | HELLO | – | status, protocol version (1), firmware major, firmware minor, **synced**, effects (u32) |
+| `0x01` | HELLO | – | status, protocol version (5), firmware major, firmware minor, **synced**, **LED count** |
 | `0x02` | SAVE | – | status |
-| `0x03` | SET_ALL | All settings, 27 bytes, see below | status |
+| `0x03` | SET_ALL | All settings, 15 bytes, see below | status |
+| `0x04` | TEST_LED | LED number from 0, or `0xFF` to end the test | status |
+| `0x05` | GET_SAVED | – | status, then the settings used at power-on, laid out as in SET_ALL |
 
 - **synced** is 0 from boot until the first successful SET_ALL, then 1. This is how the app notices a
   reboot, for example when the voltage drops while cranking, and restores the settings.
-- **effects** has bit *n* set when effect *n* is implemented. The app disables the others, so you can add
-  effects one at a time.
+- **LED count** is set in the firmware (1–254). The app needs it to test the LEDs one by one.
+- **TEST_LED** lights one LED in plain white at full brightness, ignoring all the settings, and turns the
+  others off. The app sends the next one every 3 s. The device goes back to the effect on `0xFF`, or by
+  itself after 5 s without a new TEST_LED.
+- **GET_SAVED** returns what is in the EEPROM/NVS, or the defaults if nothing valid is. The app asks once
+  per connection, to offer saving only when the settings differ.
 - **SAVE** stores the current settings in EEPROM/NVS. Load them at boot, so the lights come on right away
   instead of waiting for Android. It is only sent when the user asks, so flash wear is not a concern.
 
@@ -64,67 +70,49 @@ Each setting has its own command. SET_ALL is all of these payloads concatenated,
 
 | CMD | Setting | Offset in SET_ALL | Payload | FastLED call |
 |---|---|---|---|---|
-| `0x10` | Power | 0 | 0 = off, 1 = on | Off: `FastLED.clear(true)` and stop drawing. Keep all other settings |
-| `0x11` | Brightness | 1 | 0–255 | `FastLED.setBrightness(v)` |
-| `0x12` | Colour 1 | 2 | R, G, B | Used by effects |
-| `0x13` | Colour 2 | 5 | R, G, B | Used by effects |
-| `0x14` | Effect | 8 | Effect id | – |
-| `0x15` | Speed | 9 | 1–255 cycles per minute | The BPM argument of `beat8()` / `beatsin8()` |
-| `0x16` | Intensity | 10 | 0–255 | Meaning depends on the effect |
-| `0x17` | Direction | 11 | 0 = forward, 1 = reverse | – |
-| `0x18` | Palette | 12 | Palette id | `ColorFromPalette()`, `fill_palette()` |
-| `0x19` | Palette blending | 13 | 0 = `NOBLEND`, 1 = `LINEARBLEND` | Same, last argument |
-| `0x1A` | Colour correction | 14 | R, G, B | `FastLED.setCorrection(CRGB(r,g,b))` |
-| `0x1B` | Colour temperature | 17 | R, G, B | `FastLED.setTemperature(CRGB(r,g,b))` |
-| `0x1C` | Dithering | 20 | 0 = `DISABLE_DITHER`, 1 = `BINARY_DITHER` | `FastLED.setDither(v)` |
-| `0x1D` | Gamma | 21 | gamma × 10, 10–30; 10 = off | `napplyGamma_video(leds, n, v / 10.0f)` |
-| `0x1E` | Power limit | 22 | volts (u8), milliamps (u16); 0 mA = unlimited | `FastLED.setMaxPowerInMilliWatts((uint32_t)v * ma)`; for unlimited pass `0xFFFFFFFF` |
-| `0x1F` | Max refresh rate | 25 | Hz (u16); 0 = unlimited | `FastLED.setMaxRefreshRate(hz)` |
+| `0x10` | Brightness | 0 | 0–255 | `FastLED.setBrightness(v)` |
+| `0x11` | Color | 1 | R, G, B | Used by effects |
+| `0x12` | Effect | 4 | Effect id | – |
+| `0x13` | Speed | 5 | 1–50 cycles per minute | The BPM argument of `beat8()` / `beatsin8()` |
+| `0x14` | Depth | 6 | 0–255 | Used by Pulse |
+| `0x15` | Palette | 7 | Palette id | `ColorFromPalette()`, always with `LINEARBLEND` |
+| `0x16` | White balance | 8 | R, G, B | `FastLED.setCorrection(CRGB(r,g,b))` |
+| `0x17` | Color temperature | 11 | R, G, B (the app converts from kelvin) | `FastLED.setTemperature(CRGB(r,g,b))` |
+| `0x18` | Gamma | 14 | gamma × 10, 10–30; 10 = off | `napplyGamma_video(leds, n, v / 10.0f)` |
 
 Apply gamma to a freshly drawn frame, right before `show()`. Applying it again to the same buffer
 compounds, so redraw static effects as well.
 
 ### Effects
 
-C1 and C2 are the two colours. "Cycle" is one repetition, at *speed* cycles per minute.
+"Cycle" is one repetition, at *speed* cycles per minute.
 
-| Id | Name | Uses | Behaviour | Intensity |
-|---|---|---|---|---|
-| 0 | Static | C1 | Solid colour | – |
-| 1 | Pulse | C1, speed | Breathes, one breath per cycle | Depth: 255 fades to black |
-| 2 | Cycle RGB | speed | Whole strip in one hue, full colour wheel per cycle | – |
-| 3 | Rainbow | speed, direction | Moving rainbow (`fill_rainbow`) | Density: hue step between LEDs |
-| 4 | Palette flow | palette, blending, speed, direction | Palette scrolls along the strip | Density: palette step between LEDs |
-| 5 | Gradient | C1, C2 | Still gradient from C1 to C2 | – |
-| 6 | Colour wipe | C1, C2, speed, direction | C1 fills the strip, then C2 | – |
-| 7 | Chase | C1, C2, speed, direction | Theatre chase, C1 dots on C2 | Spacing between dots |
-| 8 | Scanner | C1, speed | Dot going back and forth | Tail length |
-| 9 | Comet | C1, speed, direction | Dot going around in one direction | Tail length |
-| 10 | Twinkle | C1, C2, speed | C1 sparkles on C2 | Density |
-| 11 | Fire | speed, direction | Fire2012 with `HeatColors_p` | Sparking |
-| 12 | Waves | palette, blending, speed | Overlapping slow sine waves | Wave height |
-| 13 | Confetti | palette, blending, speed | Random dots that fade out | Density |
-| 14 | Juggle | palette, blending, speed | Several dots weaving | Tail length |
-| 15 | Strobe | C1, speed | One short flash per cycle | – |
-
-There is no "off" effect: use Power, so that switching back on restores the previous effect.
+| Id | Name | Uses | Behaviour |
+|---|---|---|---|
+| 0 | Off | – | All LEDs dark |
+| 1 | Static | color | Solid color |
+| 2 | Pulse | color, speed, depth | Breathes, one breath per cycle. Depth 255 fades to black |
+| 3 | Cycle | palette, speed | The whole strip fades through the palette, once per cycle |
 
 ### Palettes
 
-| Id | FastLED palette | Id | FastLED palette | Id | FastLED palette |
-|---|---|---|---|---|---|
-| 0 | `RainbowColors_p` | 3 | `LavaColors_p` | 6 | `PartyColors_p` |
-| 1 | `RainbowStripeColors_p` | 4 | `OceanColors_p` | 7 | `HeatColors_p` |
-| 2 | `CloudColors_p` | 5 | `ForestColors_p` | 8 | `CRGBPalette16(C1, C2)` |
+| Id | Name | Colors |
+|---|---|---|
+| 0 | Rainbow | `RainbowColors_p` |
+| 1 | Lava | Dark red to orange and back |
+| 2 | Forest | Brown to green and back |
+| 3 | Beige | Dark to light beige and back |
+
+Palettes start and end with the same color. The app has a copy of them in `LedState.kt` for its previews.
 
 ## Example frames
 
 | Frame | Meaning |
 |---|---|
 | `A5 00 01 01 12` | HELLO, SEQ 1 |
-| `A5 01 02 11 80 0B` | Brightness 128, SEQ 2 |
-| `A5 01 02 91 00 34` | Reply to it: OK |
-| `A5 03 03 12 FF 00 00 BD` | Colour 1 = red, SEQ 3 |
+| `A5 01 02 10 80 1E` | Brightness 128, SEQ 2 |
+| `A5 01 02 90 00 21` | Reply to it: OK |
+| `A5 03 03 11 FF 00 00 87` | Color = red, SEQ 3 |
 
 The CRC of the ASCII text `123456789` is `0xF4`.
 
@@ -135,10 +123,9 @@ The CRC of the ASCII text `123456789` is `0xF4`.
   but do not call `show()` while a frame is partially received. An ESP32 does not have this problem.
 - Opening the port reboots an Uno/Nano. The app keeps sending HELLO for 10 s, then reopens the port, so
   `setup()` must finish well within that time.
-- With a cap from `FastLED.setMaxRefreshRate()`, `show()` busy-waits for the next frame, which at low rates
-  delays the replies past 100 ms. The firmware passes 0 and paces the frames in `loop()` instead.
-- `show()` turns dithering off for good once the frame rate drops below 100 Hz, so call `setDither()` before
-  every frame.
+- The firmware disables dithering, and paces the frames in `loop()` rather than with
+  `FastLED.setMaxRefreshRate()`, whose busy-wait inside `show()` would let a request arrive just before
+  the interrupts are disabled.
 - Do not print debug text on this UART. The app skips it, but it delays the replies.
 
 Receiver sketch:
@@ -157,7 +144,7 @@ uint8_t crc8(const uint8_t* p, uint8_t len) {
 }
 
 void reply(uint8_t seq, uint8_t cmd, const uint8_t* payload, uint8_t len) {
-  uint8_t out[16] = {0xA5, len, seq, (uint8_t)(cmd | 0x80)};
+  uint8_t out[21] = {0xA5, len, seq, (uint8_t)(cmd | 0x80)};
   memcpy(out + 4, payload, len);
   out[4 + len] = crc8(out + 1, len + 3);
   Serial.write(out, len + 5);

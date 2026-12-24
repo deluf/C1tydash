@@ -4,7 +4,7 @@
 /** Restarts the animation, to be called when the effect changes. */
 void resetEffect();
 
-/** Rebuilds the palette, to be called when the palette or the colours change. */
+/** Selects the palette, to be called when it changes. */
 void loadPalette(const Settings& s);
 
 /** Draws a whole new frame, without gamma. */

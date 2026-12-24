@@ -22,8 +22,8 @@ sealed interface LinkStatus {
     data object NoPermission : LinkStatus
     data class Connecting(val device: String) : LinkStatus
     data class Incompatible(val protocol: Int) : LinkStatus
-    /** [rejected] is the last setting the firmware refused, if any. */
-    data class Connected(val firmware: FirmwareInfo, val rejected: Field? = null) : LinkStatus
+    /** [saved] are the settings the strip starts with at power-on, in the format of [toBytes]. */
+    data class Connected(val firmware: FirmwareInfo, val saved: List<Byte>) : LinkStatus
 }
 
 class LinkTiming(
@@ -48,17 +48,32 @@ class LedLink(
     private val timing: LinkTiming = LinkTiming(),
 ) {
     private val wake = Channel<Unit>(Channel.CONFLATED)
-    private val saves = Channel<CompletableDeferred<Boolean>>(Channel.UNLIMITED)
+    private val requests = Channel<Request>(Channel.UNLIMITED)
     private var seq = 0
+
+    private class Request(val cmd: Int, val payload: ByteArray, val timeout: Long) {
+        val result = CompletableDeferred<Boolean>()
+    }
 
     fun stateChanged() { wake.trySend(Unit) }
 
     /** Asks the firmware to remember the current settings; false if it did not confirm. */
-    suspend fun save(): Boolean {
-        val result = CompletableDeferred<Boolean>()
-        saves.send(result)
+    suspend fun save() = request(Cmd.SAVE, timeout = timing.saveTimeout)
+
+    /** Lights only the given LED, or ends the test with [NO_LED]; false if the firmware did not confirm. */
+    suspend fun testLed(led: Int) = request(Cmd.TEST_LED, byteArrayOf(led.toByte()))
+
+    private suspend fun request(
+        cmd: Int, payload: ByteArray = ByteArray(0), timeout: Long = timing.ackTimeout,
+    ): Boolean {
+        val request = Request(cmd, payload, timeout)
+        requests.send(request)
         stateChanged()
-        return withTimeoutOrNull(4000) { result.await() } ?: run { result.cancel(); false }
+        try {
+            return withTimeoutOrNull(4000) { request.result.await() } ?: false
+        } finally {
+            request.result.cancel()  // Has no effect if completed, otherwise it must not be sent any more
+        }
     }
 
     /** Runs until the device goes away (IOException) or never answers the handshake (returns). */
@@ -93,27 +108,24 @@ class LedLink(
                 delay(timing.helloTimeout)
                 return
             }
-            var current = LinkStatus.Connected(firmware)
-            status.value = current
+            val saved = exchange(Cmd.GET_SAVED)?.takeIf { it.isOk() && it.size == 1 + STATE_SIZE } ?: return
+            status.value = LinkStatus.Connected(firmware, saved.drop(1))
             while (true) {
                 val target = desired().toBytes()
                 val field = Field.entries.firstOrNull { !it.slice(acked).contentEquals(it.slice(target)) }
                 if (field != null) {
                     val value = field.slice(target)
-                    val reply = exchange(field.cmd, value) ?: return
+                    exchange(field.cmd, value) ?: return
                     // A refused value counts as delivered, retrying it would never help.
                     acked = acked.copyOf().also { value.copyInto(it, field.offset) }
-                    val rejected = if (!reply.isOk()) field else current.rejected.takeIf { it != field }
-                    if (rejected != current.rejected) {
-                        current = current.copy(rejected = rejected)
-                        status.value = current
-                    }
                     continue
                 }
-                val save = saves.tryReceive().getOrNull()
-                if (save != null) {
-                    if (!save.isCancelled) {
-                        save.complete(exchange(Cmd.SAVE, timeout = timing.saveTimeout)?.isOk() == true)
+                val request = requests.tryReceive().getOrNull()
+                if (request != null) {
+                    if (!request.result.isCancelled) {
+                        val ok = exchange(request.cmd, request.payload, request.timeout)?.isOk() == true
+                        if (ok && request.cmd == Cmd.SAVE) status.value = LinkStatus.Connected(firmware, acked.toList())
+                        request.result.complete(ok)
                     }
                     continue
                 }
